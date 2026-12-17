@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -28,8 +29,10 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+SOURCE_CURL_CFFI = "curl_cffi"
 SOURCE_READER = "reader"
 SOURCE_DIRECT = "direct"
+DEFAULT_IMPERSONATE = "chrome"
 DEFAULT_READER_MIN_INTERVAL = 3.0
 MEMBER_INCLUDE = "id,url_token,name"
 ARTICLE_INCLUDE = "created,updated,title,author,url,column"
@@ -53,20 +56,31 @@ _DOTTED_DATE_RE = re.compile(r"更新日期[：:]\s*(\d{4})\.(\d{1,2})\.(\d{1,2}
 _CHINA_TZ = timezone(timedelta(hours=8))
 
 
+def _create_curl_session(impersonate: str) -> Any:
+    try:
+        from curl_cffi import requests as curl_requests
+    except ImportError as exc:  # pragma: no cover - dependency error path
+        raise ZhihuConnectionError(
+            "curl-cffi is required; install it with 'pip install curl-cffi'"
+        ) from exc
+    return curl_requests.Session(impersonate=impersonate)
+
+
 class ZhihuClient:
     """Read public Zhihu user and article data.
 
-    By default requests go through a public reader proxy (``source="reader"``)
-    so that local IPs blocked by Zhihu's anti-bot checks can still read public
-    pages. Set ``source="direct"`` to call Zhihu endpoints from this machine,
-    optionally with a browser cookie.
+    Requests use ``curl_cffi`` with browser TLS impersonation by default.
+    ``source="reader"`` keeps the previous public-reader fallback, and
+    ``source="direct"`` uses the standard library HTTP client.
     """
 
     def __init__(
         self,
         *,
-        source: str = SOURCE_READER,
+        source: str = SOURCE_CURL_CFFI,
         base_url: str = DEFAULT_BASE_URL,
+        impersonate: str = DEFAULT_IMPERSONATE,
+        curl_session: Any = None,
         reader_base_url: str = DEFAULT_READER_BASE_URL,
         reader_api_key: Optional[str] = None,
         reader_min_interval: float = DEFAULT_READER_MIN_INTERVAL,
@@ -76,10 +90,12 @@ class ZhihuClient:
         opener: Any = None,
         retries: int = 2,
     ) -> None:
-        if source not in (SOURCE_READER, SOURCE_DIRECT):
+        valid_sources = (SOURCE_CURL_CFFI, SOURCE_READER, SOURCE_DIRECT)
+        if source not in valid_sources:
             raise ValueError(f"Unsupported source: {source!r}")
         self.source = source
         self.base_url = base_url.rstrip("/")
+        self.impersonate = impersonate
         self.reader_base_url = reader_base_url.rstrip("/")
         self.reader_api_key = reader_api_key or os.environ.get("JINA_API_KEY")
         self.reader_min_interval = max(0.0, reader_min_interval)
@@ -90,6 +106,11 @@ class ZhihuClient:
         self.user_agent = user_agent
         self.retries = max(0, retries)
         self._opener = opener or build_opener(HTTPCookieProcessor(CookieJar()))
+        self._curl_session = (
+            curl_session if curl_session is not None else _create_curl_session(impersonate)
+            if source == SOURCE_CURL_CFFI
+            else None
+        )
 
     def get_user(self, identifier: str) -> UserIdentity:
         """Resolve either a url_token or a user id to both identifiers."""
@@ -100,6 +121,8 @@ class ZhihuClient:
 
         if self.source == SOURCE_READER:
             payload = self._reader_inner_json(target)
+        elif self.source == SOURCE_CURL_CFFI:
+            payload = self._curl_json(path, params={"include": MEMBER_INCLUDE})
         else:
             payload = self._get_json(path, params={"include": MEMBER_INCLUDE})
 
@@ -130,11 +153,30 @@ class ZhihuClient:
         value = extract_article_id(article_id)
         if self.source == SOURCE_READER:
             return self._article_from_reader(value)
+        if self.source == SOURCE_CURL_CFFI:
+            try:
+                return self._article_from_api(value, source=SOURCE_CURL_CFFI)
+            except ZhihuAPIError as exc:
+                if exc.status != 403:
+                    raise
+                return self._article_from_curl_page(value)
         return self._article_from_api(value)
 
-    def _article_from_api(self, value: str) -> ArticleInfo:
+    def _article_from_api(
+        self, value: str, source: str = SOURCE_DIRECT
+    ) -> ArticleInfo:
         path = "/api/v4/articles/" + value
-        payload = self._get_json(path, params={"include": ARTICLE_INCLUDE})
+        params = {"include": ARTICLE_INCLUDE}
+        if source == SOURCE_CURL_CFFI:
+            article_url = (
+                self.base_url.replace("www.zhihu.com", "zhuanlan.zhihu.com")
+                + "/p/"
+                + value
+            )
+            payload = self._curl_json(path, params=params, referer=article_url)
+        else:
+            payload = self._get_json(path, params=params)
+
         response_id = _string(payload.get("id"))
         if response_id and response_id != value:
             raise ZhihuResponseError(
@@ -150,8 +192,48 @@ class ZhihuClient:
             column=_parse_column(payload.get("column")),
             created=_timestamp(payload.get("created")),
             updated=_timestamp(payload.get("updated")),
-            source=SOURCE_DIRECT,
+            source=source,
             raw=payload,
+        )
+
+    def _article_from_curl_page(self, value: str) -> ArticleInfo:
+        article_url = (
+            self.base_url.replace("www.zhihu.com", "zhuanlan.zhihu.com")
+            + "/p/"
+            + value
+        )
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": self.base_url + "/",
+        }
+        body, status = self._curl_get(article_url, headers)
+        if status >= 400:
+            raise ZhihuAPIError(
+                f"Zhihu article page returned HTTP {status}",
+                status=status,
+                url=article_url,
+            )
+
+        text = body.decode("utf-8", "replace")
+        match = re.search(
+            r'<script[^>]+id="js-initialData"[^>]*>(.*?)</script>',
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            raise ZhihuResponseError(
+                f"Could not find js-initialData in {article_url!r}", url=article_url
+            )
+        state = _parse_json(html.unescape(match.group(1)).encode("utf-8"), article_url)
+        articles = state.get("initialState", {}).get("entities", {}).get("articles", {})
+        entity = articles.get(value) if isinstance(articles, dict) else None
+        if not isinstance(entity, dict):
+            raise ZhihuResponseError(
+                f"Could not find article {value!r} in page data", url=article_url
+            )
+        return _article_from_initial_data(
+            entity, value, article_url, source=SOURCE_CURL_CFFI
         )
 
     def _article_from_reader(self, value: str) -> ArticleInfo:
@@ -254,6 +336,53 @@ class ZhihuClient:
         entity = articles.get(article_id)
         return entity if isinstance(entity, dict) else None
 
+    def _curl_json(
+        self,
+        path: str,
+        params: Optional[Mapping[str, str]] = None,
+        referer: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        url = self.base_url + path
+        if params:
+            url += "?" + urlencode(params, safe=",")
+        headers = self._zhihu_headers()
+        headers.pop("User-Agent", None)
+        if referer:
+            headers["Referer"] = referer
+        body, status = self._curl_get(url, headers)
+        payload = _parse_json(body, url)
+        if status >= 400:
+            raise _api_error_from_payload(payload, status, url)
+        if isinstance(payload, dict) and "error" in payload:
+            raise _api_error_from_payload(payload, status, url)
+        if not isinstance(payload, dict):
+            raise ZhihuResponseError(
+                f"Expected a JSON object from {url!r}, got {type(payload).__name__}"
+            )
+        return payload
+
+    def _curl_get(self, url: str, headers: Dict[str, str]) -> Tuple[bytes, int]:
+        if self._curl_session is None:
+            raise ZhihuConnectionError("curl-cffi session is not initialized", url=url)
+        self._wait_for_request_slot()
+        request_headers = dict(headers)
+        if self.cookie:
+            request_headers["Cookie"] = self.cookie
+        try:
+            response = self._curl_session.get(
+                url, headers=request_headers, timeout=self.timeout
+            )
+            content = response.content
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            return content, int(getattr(response, "status_code", 0))
+        except ZhihuError:
+            raise
+        except Exception as exc:
+            raise ZhihuConnectionError(
+                f"curl-cffi request failed: {exc}", url=url
+            ) from exc
+
     def _reader_inner_json(self, target_url: str) -> Dict[str, Any]:
         envelope = self._reader_json(target_url)
         data = envelope.get("data") if isinstance(envelope, dict) else None
@@ -268,7 +397,7 @@ class ZhihuClient:
             raise _api_error_from_payload(payload, 400, target_url)
         return payload
 
-    def _wait_for_reader_slot(self) -> None:
+    def _wait_for_request_slot(self) -> None:
         interval = self.reader_min_interval
         if interval <= 0:
             return
@@ -296,8 +425,9 @@ class ZhihuClient:
         if self.reader_api_key:
             headers["Authorization"] = "Bearer " + self.reader_api_key
 
+        body, status = b"", 0
         for attempt in range(self.retries + 1):
-            self._wait_for_reader_slot()
+            self._wait_for_request_slot()
             body, status = self._request_once(url, headers)
             if status in (429, 503) and attempt < self.retries:
                 time.sleep(0.5 * (2**attempt))
@@ -416,7 +546,10 @@ def extract_article_id(value: str) -> str:
 
 
 def _article_from_initial_data(
-    entity: Dict[str, Any], article_id: str, article_url: str
+    entity: Dict[str, Any],
+    article_id: str,
+    article_url: str,
+    source: str = SOURCE_READER,
 ) -> ArticleInfo:
     created = _timestamp(entity.get("created"))
     updated = _timestamp(entity.get("updated"))
@@ -439,7 +572,7 @@ def _article_from_initial_data(
         updated=updated,
         time_text=time_text,
         time_kind=time_kind,
-        source=SOURCE_READER,
+        source=source,
         raw={
             "article_url": article_url,
             "id": response_id,
@@ -559,8 +692,9 @@ def _timestamps_from_time_text(
         date_parts = [int(part) for part in dotted.groups()]
         hour, minute = 0, 0
 
+    year, month, day = date_parts
     try:
-        local_dt = datetime(*date_parts, hour, minute, tzinfo=_CHINA_TZ)
+        local_dt = datetime(year, month, day, hour, minute, tzinfo=_CHINA_TZ)
     except ValueError:
         return None, None
     timestamp = int(local_dt.timestamp())

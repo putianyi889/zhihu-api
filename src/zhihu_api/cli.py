@@ -5,7 +5,9 @@ from typing import Optional, Sequence
 
 from .client import (
     DEFAULT_BASE_URL,
+    DEFAULT_IMPERSONATE,
     DEFAULT_READER_MIN_INTERVAL,
+    SOURCE_CURL_CFFI,
     SOURCE_DIRECT,
     SOURCE_READER,
     ZhihuClient,
@@ -20,9 +22,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--source",
-        choices=(SOURCE_READER, SOURCE_DIRECT),
-        default=SOURCE_READER,
-        help="Data source (default: public reader proxy)",
+        choices=(SOURCE_CURL_CFFI, SOURCE_READER, SOURCE_DIRECT),
+        default=SOURCE_CURL_CFFI,
+        help="Data source (default: curl-cffi)",
+    )
+    parser.add_argument(
+        "--impersonate",
+        default=DEFAULT_IMPERSONATE,
+        help="curl-cffi browser impersonation profile",
     )
     parser.add_argument("--cookie", help="Optional Zhihu cookie for direct source")
     parser.add_argument(
@@ -59,6 +66,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     client = ZhihuClient(
         source=args.source,
         base_url=args.base_url,
+        impersonate=args.impersonate,
         timeout=args.timeout,
         cookie=args.cookie,
         reader_api_key=args.reader_api_key,

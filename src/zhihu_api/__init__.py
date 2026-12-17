@@ -14,7 +14,7 @@ from .errors import (
 )
 from .models import ArticleInfo, ColumnInfo, UserIdentity, UserRef
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "ArticleInfo",

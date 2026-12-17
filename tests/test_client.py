@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from datetime import datetime, timezone
+from email.message import Message
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -11,6 +12,7 @@ from zhihu_api import (
     extract_article_id,
     extract_member_identifier,
 )
+from zhihu_api.client import SOURCE_CURL_CFFI
 
 USER_ID = "0970f947b898ecc0ec035f9126dd4e08"
 URL_TOKEN = "excited-vczh"
@@ -146,6 +148,26 @@ class FakeOpener:
         return FakeResponse(payload, status)
 
 
+class FakeCurlResponse:
+    def __init__(self, body, status=200):
+        self.content = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.status_code = status
+
+
+class FakeCurlSession:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.requests.append(url)
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        body, status = item
+        return FakeCurlResponse(body, status)
+
+
 class ZhihuClientTests(unittest.TestCase):
     def make_client(self, responses, source="direct"):
         opener = FakeOpener(responses)
@@ -153,6 +175,16 @@ class ZhihuClientTests(unittest.TestCase):
             source=source, opener=opener, retries=0, reader_min_interval=0.0
         )
         return client, opener
+
+    def make_curl_client(self, responses):
+        session = FakeCurlSession(responses)
+        client = ZhihuClient(
+            source=SOURCE_CURL_CFFI,
+            curl_session=session,
+            retries=0,
+            reader_min_interval=0.0,
+        )
+        return client, session
 
     def test_get_user_id_from_url_token_and_profile_url(self):
         client, opener = self.make_client([(MEMBER_PAYLOAD, 200)] * 2)
@@ -178,6 +210,42 @@ class ZhihuClientTests(unittest.TestCase):
 
         self.assertEqual(client.get_user_id(URL_TOKEN), USER_ID)
         self.assertIn("r.jina.ai/http://www.zhihu.com/api/v4/members/", opener.requests[0])
+
+    def test_curl_client_resolves_user(self):
+        client, session = self.make_curl_client([(MEMBER_PAYLOAD, 200)])
+
+        self.assertEqual(client.get_user_id(URL_TOKEN), USER_ID)
+        self.assertIn("/api/v4/members/" + URL_TOKEN, session.requests[0])
+
+    def test_curl_client_reads_article_api(self):
+        client, session = self.make_curl_client([(ARTICLE_PAYLOAD, 200)])
+
+        info = client.get_article(ARTICLE_ID)
+        self.assertEqual(info.title, "文章标题")
+        self.assertEqual(info.column_title, "专栏标题")
+        self.assertEqual(info.author_name, "文章作者")
+        self.assertEqual(info.published_at, datetime.fromtimestamp(1579000000, tz=timezone.utc))
+        self.assertEqual(info.source, SOURCE_CURL_CFFI)
+        self.assertIn("/api/v4/articles/" + ARTICLE_ID, session.requests[0])
+
+    def test_curl_client_falls_back_to_embedded_page_when_api_forbidden(self):
+        forbidden = {"error": {"code": 40352, "message": "禁止访问"}}
+        page_html = (
+            '<html><script id="js-initialData">'
+            + json.dumps(READER_INITIAL_DATA)
+            + "</script></html>"
+        )
+        client, session = self.make_curl_client(
+            [(forbidden, 403), (page_html.encode("utf-8"), 200)]
+        )
+
+        info = client.get_article(ARTICLE_ID)
+        self.assertEqual(info.title, "我这两年收藏的目标检测好文分享")
+        self.assertEqual(info.column_title, "遥感目标检测")
+        self.assertEqual(info.created, 1589356214)
+        self.assertEqual(info.author.id, "author-id")
+        self.assertEqual(info.source, SOURCE_CURL_CFFI)
+        self.assertEqual(len(session.requests), 2)
 
     def test_reader_requests_are_throttled(self):
         self.assertEqual(ZhihuClient().reader_min_interval, 3.0)
@@ -223,7 +291,9 @@ class ZhihuClientTests(unittest.TestCase):
         self.assertEqual(info.author.id, "author-id")
         self.assertEqual(info.author.url_token, "pao-zhe-xiao-yue")
         self.assertEqual(info.column_title, "遥感目标检测")
-        self.assertEqual(info.column.id, "c_1222921270964506624")
+        column = info.column
+        assert column is not None
+        self.assertEqual(column.id, "c_1222921270964506624")
         self.assertEqual(info.column_author.id, "column-author-id")
         self.assertEqual(info.created, 1589356214)
         self.assertEqual(info.updated, 1592187916)
@@ -234,7 +304,7 @@ class ZhihuClientTests(unittest.TestCase):
         self.assertEqual(
             info.updated_at, datetime.fromtimestamp(1592187916, tz=timezone.utc)
         )
-        self.assertEqual(info.column.created, 1584347151)
+        self.assertEqual(column.created, 1584347151)
         self.assertEqual(len(opener.requests), 1)
 
     def test_reader_falls_back_to_markdown_when_initial_data_missing(self):
@@ -298,7 +368,7 @@ class ZhihuClientTests(unittest.TestCase):
             "https://www.zhihu.com/api/v4/articles/1",
             404,
             "Not Found",
-            {},
+            Message(),
             io.BytesIO(json.dumps({"error": {"code": 404, "message": "不存在"}}).encode()),
         )
         client, _ = self.make_client([error])

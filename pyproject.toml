@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zhihu-api"
-version = "0.2.1"
+version = "0.3.0"
 description = "A small Python client for Zhihu's public web APIs"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "putianyi889" }]
 keywords = ["zhihu", "知乎", "api", "scraper", "public-api"]
@@ -16,14 +16,13 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Internet :: WWW/HTTP",
 ]
-dependencies = []
+dependencies = ["curl-cffi>=0.17,<1"]
 
 [project.scripts]
 zhihu-api = "zhihu_api.cli:main"
